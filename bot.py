@@ -6,7 +6,27 @@ import html
 import time
 import shutil
 import tempfile
+import uuid
 import subprocess
+
+
+def _auto_update_tools():
+    """TikTok/Snapchat/Instagram change their sites all the time and yt-dlp / gallery-dl ship fixes within days.
+    On every start the bot upgrades both to the newest version, so a redeploy/restart on Render is enough to pick up
+    a fix (set AUTO_UPDATE_TOOLS=0 to switch this off). Never stops the bot from starting if it fails."""
+    if os.environ.get("AUTO_UPDATE_TOOLS", "1") == "0":
+        return
+    try:
+        proc = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir", "--upgrade",
+                               "yt-dlp", "gallery-dl"], capture_output=True, text=True, timeout=150)
+        print("[UPDATE] yt-dlp / gallery-dl upgrade finished" if proc.returncode == 0
+              else f"[UPDATE] upgrade skipped: {(proc.stderr or '')[-200:]}")
+    except Exception as e:
+        print(f"[UPDATE] upgrade skipped: {e}")
+
+
+_auto_update_tools()
+
 import requests
 import telebot
 import yt_dlp
@@ -143,7 +163,11 @@ def unshorten_url(url):
     """Expands short links like pin.it cleanly."""
     try:
         response = requests.get(url, headers=HEADERS, allow_redirects=True, timeout=30)
-        return response.url
+        final = response.url
+        # Some sites bounce server visitors to a login / captcha page. That address is useless, so keep the real link.
+        if any(k in final.lower() for k in ("/login", "captcha", "/verify", "accounts/login")):
+            return url
+        return final
     except Exception:
         return url
 
@@ -157,6 +181,7 @@ TG_PHOTO_MAX_RATIO = 20                   # longest side / shortest side limit f
 MAX_VIDEO_BYTES = 50 * 1024 * 1024        # Telegram's bot upload limit
 PHOTO_EXTS = ('.jpg', '.jpeg', '.png', '.webp')
 VIDEO_EXTS = ('.mp4', '.mov', '.m4v', '.webm', '.mkv')
+MAX_DOWNLOAD_BYTES = 400 * 1024 * 1024    # we download up to this size; anything above 50 MB is compressed before sending
 
 
 class PhotoProgress:
@@ -347,9 +372,63 @@ def _send_documents(chat_id, paths, caption):
             bot.send_document(chat_id, f, caption=(caption if idx == 0 else None) or None, parse_mode="HTML")
 
 
+def _video_duration(path):
+    """Length of a video in seconds (None when ffprobe is missing or cannot tell)."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                              "-of", "default=nw=1:nk=1", path], capture_output=True, text=True, timeout=30).stdout
+        return float(out.strip())
+    except Exception:
+        return None
+
+
+def shrink_video_for_telegram(path):
+    """Telegram bots cannot send files above 50 MB. Instead of failing, re-encode the video so it fits.
+    Returns the path of the smaller file, or None when that is not possible (no ffmpeg / extremely long video)."""
+    if not shutil.which("ffmpeg"):
+        return None
+    duration = _video_duration(path)
+    if not duration or duration <= 0:
+        return None
+    target_bits = MAX_VIDEO_BYTES * 0.92 * 8
+    video_kbps = int(target_bits / duration / 1000) - 96          # 96 kbps is kept for the sound
+    if video_kbps < 120:
+        return None
+    out = os.path.splitext(path)[0] + "_small.mp4"
+    cmd = ["ffmpeg", "-y", "-i", path, "-vf", "scale='min(1280,iw)':-2", "-c:v", "libx264", "-preset", "veryfast",
+           "-b:v", f"{video_kbps}k", "-maxrate", f"{int(video_kbps * 1.25)}k", "-bufsize", f"{video_kbps * 2}k",
+           "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", out]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=420)
+    except Exception as e:
+        print(f"[VIDEO] compression failed: {e}")
+        return None
+    if os.path.exists(out) and 0 < os.path.getsize(out) <= MAX_VIDEO_BYTES:
+        return out
+    return None
+
+
+def send_video_smart(chat_id, path):
+    """Sends a video no matter what: compresses it when it is over 50 MB and, if Telegram refuses it as a 'video',
+    sends the very same file as a document so the user still gets it."""
+    send_path = path
+    if os.path.getsize(path) > MAX_VIDEO_BYTES:
+        send_path = shrink_video_for_telegram(path)
+        if not send_path:
+            raise ValueError("video is over Telegram's 50 MB limit and could not be compressed")
+    try:
+        with open(send_path, 'rb') as video:
+            bot.send_video(chat_id, video, caption=BOT_CAPTION, parse_mode="HTML", supports_streaming=True)
+    except telebot.apihelper.ApiTelegramException as e:
+        if e.error_code == 429:
+            raise
+        print(f"[VIDEO] Telegram refused it as a video ({e}); sending it as a file instead.")
+        with open(send_path, 'rb') as doc:
+            bot.send_document(chat_id, doc, caption=BOT_CAPTION, parse_mode="HTML")
+
+
 def _send_video_file(chat_id, path):
-    with open(path, 'rb') as video:
-        bot.send_video(chat_id, video, caption=BOT_CAPTION, parse_mode="HTML")
+    send_video_smart(chat_id, path)
 
 
 def send_photo_files(chat_id, paths, caption=BOT_CAPTION):
@@ -437,7 +516,7 @@ def list_media_files(folder):
             low = name.lower()
             if low.endswith(PHOTO_EXTS):
                 found.append(full)
-            elif low.endswith(VIDEO_EXTS) and os.path.getsize(full) <= MAX_VIDEO_BYTES:
+            elif low.endswith(VIDEO_EXTS) and os.path.getsize(full) <= MAX_DOWNLOAD_BYTES:   # >50 MB gets compressed when sent
                 found.append(full)
     found.sort(key=lambda p: (os.stat(p).st_mtime_ns, p))
     return found
@@ -815,7 +894,355 @@ def find_fuller_media_set(raw_url, resolved_url, have_files, skip_names=()):
     return None, None
 
 
-def try_photo_engines(chat_id, raw_url, resolved_url):
+# =====================================================================================
+# --- EXTRA ENGINES: TIKTOK PAGE READER, SNAPCHAT, ANY-PAGE VIDEO, YT-DLP "BROWSER MODE" ---
+# These work even when the owner switched "allow downloads" OFF: that switch only hides the download button in the
+# app. The video itself is still in the public page / CDN, which is what these engines read.
+# =====================================================================================
+DESKTOP_HEADERS = {
+    'User-Agent': HEADERS['User-Agent'],
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+}
+MOBILE_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) '
+                  'Version/17.4 Mobile/15E148 Safari/604.1',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+}
+LINK_PREVIEW_HEADERS = {
+    'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+    'Accept-Language': 'en-US,en;q=0.9',
+}
+
+
+def looks_like_video(data):
+    """True when the first bytes belong to a real video file (mp4/mov, webm/mkv, flv, avi, MPEG-TS)."""
+    if len(data) < 12:
+        return False
+    return (data[4:8] == b'ftyp' or data[:4] == b'\x1a\x45\xdf\xa3' or data[:3] == b'FLV'
+            or (data[:4] == b'RIFF' and data[8:12] == b'AVI ') or (len(data) > 188 and data[0] == 0x47 and data[188] == 0x47))
+
+
+def fetch_any_media(url, dest_dir, idx=1, headers=None, session=None):
+    """Downloads one link and checks what it REALLY is by looking at the first bytes (so an error page or an expired
+    link is never sent as if it were a video). Pictures and videos both work. Returns the saved file path."""
+    getter = session.get if session else requests.get
+    last_err = None
+    for attempt in range(2):
+        try:
+            with getter(url, headers=headers or HEADERS, stream=True, timeout=(15, 90), allow_redirects=True) as r:
+                r.raise_for_status()
+                chunks = r.iter_content(chunk_size=256 * 1024)
+                first = next(chunks, b'')
+                img_ext = sniff_image_ext(first)
+                if img_ext:
+                    kind, ext = 'photo', img_ext
+                elif looks_like_video(first):
+                    kind, ext = 'video', 'mp4'
+                else:
+                    raise ValueError("download is not a picture or video (blocked or expired link?)")
+                path = os.path.join(dest_dir, f"{kind}_{idx:03d}_{uuid.uuid4().hex[:6]}.{ext}")
+                total = len(first)
+                with open(path, "wb") as f:
+                    f.write(first)
+                    for chunk in chunks:
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_DOWNLOAD_BYTES:
+                            raise ValueError("file is too big")
+                        f.write(chunk)
+                return path
+        except Exception as e:
+            last_err = e
+            time.sleep(1)
+    raise last_err
+
+
+def fetch_video_file(url, dest_dir, idx=1, headers=None, session=None):
+    """Same as fetch_any_media but the result must be a video."""
+    path = fetch_any_media(url, dest_dir, idx, headers=headers, session=session)
+    if not path.lower().endswith('.mp4'):
+        raise ValueError("link gave a picture, not a video")
+    return path
+
+
+def _clean_json_url(u):
+    return html.unescape(u).replace('\\u002F', '/').replace('\\u0026', '&').replace('\\/', '/').replace('\\u003d', '=')
+
+
+def _json_from_script(page, script_id):
+    m = re.search(r'<script[^>]*\bid=["\']' + re.escape(script_id) + r'["\'][^>]*>(.*?)</script>', page, re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except Exception:
+        return None
+
+
+def parse_tiktok_page(page):
+    """Reads a TikTok web page and returns (video_urls, image_url_lists). TikTok puts the whole post - including the
+    playable video address - in a JSON block of the page, whether or not downloads are allowed."""
+    data = _json_from_script(page, "__UNIVERSAL_DATA_FOR_REHYDRATION__") or _json_from_script(page, "SIGI_STATE")
+    videos, images = [], []
+    if not isinstance(data, dict):
+        return videos, images
+    item = None
+    scope = data.get("__DEFAULT_SCOPE__")
+    if isinstance(scope, dict):
+        detail = scope.get("webapp.video-detail") or {}
+        item = (detail.get("itemInfo") or {}).get("itemStruct")
+    if not item and isinstance(data.get("ItemModule"), dict):
+        item = next(iter(data["ItemModule"].values()), None)
+    if not isinstance(item, dict):
+        return videos, images
+
+    post = item.get("imagePost")
+    if isinstance(post, dict):
+        for im in post.get("images") or []:
+            urls = [u for u in ((im.get("imageURL") or {}).get("urlList") or []) if isinstance(u, str)]
+            if urls:
+                images.append(urls)                      # several mirrors of the same picture: tried in order
+        if images:
+            return videos, images
+
+    video = item.get("video") or {}
+    cands = [video.get("playAddr"), video.get("downloadAddr")]
+    for br in video.get("bitrateInfo") or []:
+        cands.extend(((br.get("PlayAddr") or {}).get("UrlList")) or [])
+    for c in cands:
+        c = _clean_json_url(c) if isinstance(c, str) else ""
+        if c.startswith("http") and c not in videos:
+            videos.append(c)
+    return videos, images
+
+
+def fetch_tiktok_page_media(url, work_dir):
+    """TikTok engine #2 (no third-party service): open the TikTok page like a browser and take the video / photos
+    straight from it. Works for videos whose download button is switched off."""
+    session = requests.Session()
+    videos, images, last_err = [], [], None
+    for headers in (DESKTOP_HEADERS, MOBILE_HEADERS):
+        try:
+            r = session.get(url, headers=headers, timeout=30, allow_redirects=True)
+            videos, images = parse_tiktok_page(r.text)
+        except Exception as e:
+            last_err = e
+            continue
+        if videos or images:
+            break
+    if not (videos or images):
+        raise Exception(f"TikTok page had no media data ({last_err or 'blocked or login wall'})")
+    if images:
+        files = download_images(images, work_dir)
+        if files:
+            return files
+        raise Exception("TikTok photo post found but its pictures could not be downloaded")
+    dl_headers = dict(DESKTOP_HEADERS, Referer="https://www.tiktok.com/")
+    for v in videos:
+        try:
+            return [fetch_video_file(v, work_dir, 1, headers=dl_headers, session=session)]
+        except Exception as e:
+            last_err = e
+    raise Exception(f"TikTok video address found but could not be downloaded: {last_err}")
+
+
+def tikwm_lookup_any(raw_url, resolved_url):
+    """TikWM lookup that tries the link as the user sent it, the expanded link, and the expanded link without the
+    tracking part (?_r=1&u_code=...). Never raises."""
+    candidates = []
+    for c in (raw_url, resolved_url, (resolved_url or "").split("?")[0]):
+        if c and c not in candidates:
+            candidates.append(c)
+    res = {}
+    for cand in candidates:
+        try:
+            res = tikwm_lookup(cand)
+        except Exception as e:
+            print(f"[TIKWM] lookup failed for {cand}: {e}")
+            continue
+        if res.get("code") == 0 and "data" in res:
+            return res
+    return res
+
+
+def parse_page_media(page):
+    """Finds the media a public web page offers. Returns (story_urls, video_urls, image_urls).
+    story_urls: 'mediaUrl' entries (Snapchat stories list one per snap), video_urls: og:video / contentUrl / video tags,
+    image_urls: og:image (only meant for pages that have no video)."""
+    stories, videos, images = [], [], []
+
+    def add(lst, u):
+        u = _clean_json_url(u)
+        if u.startswith("http") and u.split('?')[0] not in [x.split('?')[0] for x in lst] \
+                and not any(j in u for j in ("rsrc.php", "static.xx.fbcdn.net", "static.cdninstagram.com")):
+            lst.append(u)
+
+    for tag in re.findall(r'<meta\b[^>]*>', page, flags=re.I):
+        prop = re.search(r'(?:property|name)=["\']([^"\']+)["\']', tag, re.I)
+        cont = re.search(r'content=["\']([^"\']+)["\']', tag, re.I)
+        if not prop or not cont:
+            continue
+        p = prop.group(1).lower()
+        if p in ('og:video', 'og:video:url', 'og:video:secure_url', 'twitter:player:stream'):
+            add(videos, cont.group(1))
+        elif p in ('og:image', 'og:image:url', 'twitter:image', 'twitter:image:src'):
+            add(images, cont.group(1))
+    for m in re.finditer(r'<(?:video|source)\b[^>]*?\bsrc=["\']([^"\']+)["\']', page, re.I):
+        add(videos, m.group(1))
+
+    text = page.replace('\\u002F', '/').replace('\\/', '/').replace('\\u0026', '&')
+    for m in re.finditer(r'"(?:contentUrl|contentURL|videoUrl|video_url|playbackUrl|streamUrl)"\s*:\s*"(https?://[^"]+)"', text):
+        add(videos, m.group(1))
+    for m in re.finditer(r'"(?:mediaUrl|snapMediaUrl)"\s*:\s*"(https?://[^"]+)"', text):
+        add(stories, m.group(1))
+    for u in re.findall(r'https://[A-Za-z0-9.\-]*sc-cdn\.net/[^\s"\'<>\\]+\.(?:mp4|m4v|mov)[^\s"\'<>\\]*', text):
+        add(videos, u)
+    return stories, videos, images
+
+
+def fetch_snapchat_media(url, work_dir):
+    """Snapchat Spotlight videos, shared snaps and stories: reads the public page and downloads the media from it."""
+    session = requests.Session()
+    stories, videos, images, last_err = [], [], [], None
+    for headers in (DESKTOP_HEADERS, LINK_PREVIEW_HEADERS, MOBILE_HEADERS):
+        try:
+            r = session.get(url, headers=headers, timeout=30, allow_redirects=True)
+        except Exception as e:
+            last_err = e
+            continue
+        s, v, i = parse_page_media(r.text)
+        for src, dst in ((s, stories), (v, videos), (i, images)):
+            for u in src:
+                if u.split('?')[0] not in [x.split('?')[0] for x in dst]:
+                    dst.append(u)
+        if stories or videos:
+            break
+    dl_headers = dict(DESKTOP_HEADERS, Referer="https://www.snapchat.com/")
+
+    files = []
+    for idx, u in enumerate(stories[:10], 1):               # a story: every snap, in order
+        try:
+            files.append(fetch_any_media(u, work_dir, idx, headers=dl_headers, session=session))
+        except Exception as e:
+            last_err = e
+    if files:
+        return files
+    for u in videos:                                         # a single video: the first address that works
+        try:
+            return [fetch_any_media(u, work_dir, 1, headers=dl_headers, session=session)]
+        except Exception as e:
+            last_err = e
+    if videos or stories:
+        raise Exception(f"Snapchat video found but could not be downloaded: {last_err}")
+    if images:                                               # a photo snap (no video on the page)
+        files = download_images(images, work_dir)
+        if files:
+            return files
+    raise Exception(f"Snapchat page had no media ({last_err or 'private, removed or blocked'})")
+
+
+def fetch_page_video(url, work_dir):
+    """Last resort for any public page (Facebook, Pinterest, ...): the video the page offers to link previews."""
+    for headers in (LINK_PREVIEW_HEADERS, DESKTOP_HEADERS):
+        try:
+            r = requests.get(url, headers=headers, timeout=30, allow_redirects=True)
+        except Exception:
+            continue
+        stories, videos, _images = parse_page_media(r.text)
+        last_err = None
+        for u in stories + videos:
+            try:
+                return [fetch_video_file(u, work_dir, 1, headers=DESKTOP_HEADERS)]
+            except Exception as e:
+                last_err = e
+        if last_err:
+            raise Exception(f"page video could not be downloaded: {last_err}")
+    raise Exception("page offers no video")
+
+
+def run_ytdlp_browser_mode(url, work_dir):
+    """yt-dlp again, but pretending to be a real Chrome browser (TLS fingerprint) - gets past blocks that stop the
+    plain yt-dlp request. Needs the curl_cffi package (in requirements.txt); without it this simply fails and the
+    next engine is used."""
+    opts = {
+        'format': 'best[ext=mp4]/best',
+        'outtmpl': os.path.join(work_dir, '%(id)s.%(ext)s'),
+        'max_filesize': MAX_DOWNLOAD_BYTES,
+        'nocheckcertificate': True,
+        'quiet': True,
+        'no_warnings': True,
+        'retries': 3,
+        'socket_timeout': 30,
+        'http_headers': HEADERS,
+    }
+    if os.path.exists('cookies.txt'):
+        opts['cookiefile'] = 'cookies.txt'
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    opts['impersonate'] = ImpersonateTarget('chrome')
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.extract_info(url, download=True)
+    files = list_media_files(work_dir)
+    if not files:
+        raise Exception("yt-dlp browser mode downloaded nothing")
+    return files
+
+
+def send_from_engine(chat_id, name, engine, errors=None, action='upload_video'):
+    """Runs ONE engine in its own temp folder and sends what it found. True = the user got the media."""
+    os.makedirs("downloads", exist_ok=True)
+    work_dir = tempfile.mkdtemp(prefix="eng_", dir="downloads")
+    try:
+        with PhotoProgress(chat_id, action):
+            try:
+                files = engine(work_dir)
+            except Exception as e:
+                print(f"[ENGINE] {name} failed: {e}")
+                if errors is not None:
+                    errors.append(f"{name}: {str(e)[:200]}")
+                return False
+            if not files:
+                return False
+            try:
+                send_media_files(chat_id, files)
+                print(f"[ENGINE] Sent {len(files)} file(s) using {name}")
+            except Exception as e:
+                # Part of it may already be delivered, so stop here (another engine would send duplicates).
+                print(f"[ENGINE] Sending to Telegram failed: {e}")
+                if errors is not None:
+                    errors.append(f"{name} (send): {str(e)[:200]}")
+                bot.send_message(chat_id, "⚠️ I got the media but Telegram would not accept it. Please try again in a moment.")
+            return True
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def report_failure(message, raw_url, errors):
+    """The 'could not download' reply. Honest wording: a failure is NOT automatically the user's fault, so it no
+    longer claims the link is incorrect. The admin gets the technical reasons so the real cause can be fixed."""
+    try:
+        bot.send_chat_action(message.chat.id, 'typing')
+    except Exception:
+        pass
+    bot.reply_to(
+        message,
+        "😕 <b>I couldn't get this one right now.</b>\n\n"
+        "Your link looks fine. The platform sometimes blocks my server for a moment, or the video was removed or is "
+        "private.\n\n"
+        "🔄 Please send the same link again in a minute. If it still fails, the admin has been told and will fix it.",
+        parse_mode="HTML"
+    )
+    if ADMIN_ID:
+        try:
+            details = "\n".join(errors[-10:]) if errors else "(no engine reported an error)"
+            bot.send_message(ADMIN_ID, f"🔧 Download failed\n🔗 {raw_url}\n\n{details}"[:3800])
+        except Exception:
+            pass
+
+
+def try_photo_engines(chat_id, raw_url, resolved_url, errors=None):
     """Photo-post fallbacks, used when yt-dlp could not handle the link (yt-dlp has no support for TikTok photo
     posts, Facebook photos or Instagram image posts). Returns True if something was sent to the user."""
     os.makedirs("downloads", exist_ok=True)
@@ -839,6 +1266,12 @@ def try_photo_engines(chat_id, raw_url, resolved_url):
             engines.insert(0, slide_engine)   # no login: gallery-dl cannot work, so try the quick slide-by-slide way first
     if not is_x:
         engines.append(("page preview", lambda d: fetch_page_meta_images(resolved_url, d)))
+        engines.append(("page video", lambda d: fetch_page_video(resolved_url, d)))
+
+    # yt-dlp pretending to be a real browser: first extra try for everything except Instagram/X (which have their own
+    # tuned engines above) and TikTok photo posts (yt-dlp cannot read those at all).
+    if not is_instagram and not is_x and "/photo/" not in low:
+        engines.insert(0, ("yt-dlp (browser mode)", lambda d: run_ytdlp_browser_mode(raw_url, d)))
 
     tried_engines = []      # engines already used for this link, so the "more slides?" check never repeats them
     with PhotoProgress(chat_id) as progress:
@@ -851,6 +1284,8 @@ def try_photo_engines(chat_id, raw_url, resolved_url):
                     files = engine(work_dir)
                 except Exception as e:
                     print(f"[PHOTO] {name} failed for {resolved_url}: {e}")
+                    if errors is not None:
+                        errors.append(f"{name}: {str(e)[:200]}")
                     continue
                 if not files:
                     continue
@@ -1067,7 +1502,8 @@ def handle_download(message):
         "fb.com",
         "twitter.com",
         "x.com",
-        "snapchat.com"
+        "snapchat.com",
+        "snap.com"
     ]
 
     if not any(domain in url for domain in supported_domains):
@@ -1089,11 +1525,13 @@ def handle_download(message):
     if not os.path.exists('downloads'):
         os.makedirs('downloads')
 
-    # --- TIKTOK BULLETPROOF ENGINE (TIKWM + YT-DLP FALLBACK) ---
+    errors = []     # what each engine said when it failed - shown to the admin if everything fails (see report_failure)
+
+    # --- TIKTOK BULLETPROOF ENGINE (TIKWM -> TIKTOK PAGE READER -> YT-DLP -> BROWSER-MODE YT-DLP -> GALLERY-DL) ---
     if "tiktok.com" in url or "vt.tiktok.com" in url or "vm.tiktok.com" in url:
         try:
             bot.send_chat_action(message.chat.id, 'upload_video')
-            res = tikwm_lookup(raw_url)   # retries automatically if TikWM's free API says "too many requests"
+            res = tikwm_lookup_any(raw_url, resolved_url)   # retries automatically if TikWM's free API says "too many requests"
 
             if res.get("code") == 0 and "data" in res:
                 data = res["data"]
@@ -1105,30 +1543,43 @@ def handle_download(message):
                     send_photo_urls(message.chat.id, image_urls)
                     return
 
-                # Handle TikTok videos
-                play_url = data.get("play") or data.get("hdplay")
-                if play_url:
-                    video_url = play_url if play_url.startswith("http") else "https://www.tikwm.com" + play_url
-                    video_bytes = requests.get(video_url, headers=HEADERS, timeout=30).content
-                    file_path = "downloads/tiktok_no_watermark.mp4"
-                    
-                    with open(file_path, "wb") as f:
-                        f.write(video_bytes)
-
-                    with open(file_path, "rb") as video:
-                        bot.send_video(message.chat.id, video, caption=BOT_CAPTION, parse_mode="HTML")
-
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-                    return
+                # Handle TikTok videos. Every address TikWM gives is tried (no-watermark, HD, then watermarked as a last
+                # resort - a video with a small watermark beats an error). Each download is checked to be a real video,
+                # and every user gets their own temp folder (the old shared file name mixed up simultaneous users).
+                video_urls = []
+                for key in ("play", "hdplay", "wmplay"):
+                    u = data.get(key)
+                    if u:
+                        video_urls.append(u if u.startswith("http") else "https://www.tikwm.com" + u)
+                if video_urls:
+                    work_dir = tempfile.mkdtemp(prefix="tt_", dir="downloads")
+                    try:
+                        for video_url in video_urls:
+                            try:
+                                path = fetch_video_file(video_url, work_dir, 1, headers=DESKTOP_HEADERS)
+                                tg_call(_send_video_file, message.chat.id, path)
+                                return
+                            except Exception as v_err:
+                                print(f"TikWM video address failed ({video_url[:80]}): {v_err}")
+                                errors.append(f"TikWM video: {str(v_err)[:150]}")
+                    finally:
+                        shutil.rmtree(work_dir, ignore_errors=True)
+            else:
+                errors.append(f"TikWM: {str(res.get('msg', 'no answer'))[:150]}")
 
         except Exception as err:
-            print("TikWM API error, switching to yt-dlp TikTok fallback:", err)
+            print("TikWM API error, switching to the next TikTok engine:", err)
+            errors.append(f"TikWM: {str(err)[:150]}")
+
+        # TikTok engine #2: read the TikTok page itself (works even when the owner turned downloads off)
+        if send_from_engine(message.chat.id, "TikTok page reader",
+                            lambda d: fetch_tiktok_page_media(resolved_url, d), errors):
+            return
 
         # TikTok photo post that TikWM could not give us: yt-dlp cannot read photo posts at all,
         # so go straight to the photo engines (gallery-dl etc.) instead of wasting time on it.
         if "/photo/" in url:
-            if try_photo_engines(message.chat.id, raw_url, resolved_url):
+            if try_photo_engines(message.chat.id, raw_url, resolved_url, errors):
                 return
 
         # Bulletproof fallback for TikTok videos using yt-dlp if TikWM fails
@@ -1137,9 +1588,11 @@ def handle_download(message):
             ydl_opts = {
                 'format': 'best[ext=mp4]/best',
                 'outtmpl': 'downloads/%(id)s.%(ext)s',
-                'max_filesize': 50 * 1024 * 1024,
+                'max_filesize': MAX_DOWNLOAD_BYTES,
                 'nocheckcertificate': True,
                 'quiet': True,
+                'retries': 3,
+                'socket_timeout': 30,
                 'http_headers': HEADERS
             }
             if os.path.exists('cookies.txt'):
@@ -1149,14 +1602,28 @@ def handle_download(message):
                 info = ydl.extract_info(raw_url, download=True)
                 filename = ydl.prepare_filename(info)
 
-            with open(filename, 'rb') as video:
-                bot.send_video(message.chat.id, video, caption=BOT_CAPTION)
-
-            if os.path.exists(filename):
-                os.remove(filename)
+            try:
+                tg_call(_send_video_file, message.chat.id, filename)
+            finally:
+                if os.path.exists(filename):
+                    os.remove(filename)
             return
         except Exception as ydl_err:
             print("TikTok yt-dlp fallback error:", ydl_err)
+            errors.append(f"yt-dlp: {str(ydl_err)[:200]}")
+
+        # Last engines (yt-dlp pretending to be Chrome, gallery-dl). The generic code further down would only repeat
+        # the plain yt-dlp attempt that just failed, so for TikTok everything ends here.
+        if try_photo_engines(message.chat.id, raw_url, resolved_url, errors):
+            return
+        report_failure(message, raw_url, errors)
+        return
+
+    # --- SNAPCHAT ENGINE (Spotlight, shared snaps, stories): read the public page first, then the generic engines ---
+    if "snapchat.com" in url or "snap.com" in url:
+        if send_from_engine(message.chat.id, "Snapchat reader",
+                            lambda d: fetch_snapchat_media(resolved_url, d), errors):
+            return
 
     # --- RAPIDAPI PINTEREST ENGINE ---
     if "pinterest.com" in url or "pin.it" in url:
@@ -1190,19 +1657,20 @@ def handle_download(message):
                 
                 if is_video:
                     bot.send_chat_action(message.chat.id, 'upload_video')
-                    v_bytes = requests.get(media_url, headers=HEADERS, timeout=30).content
-                    f_path = "downloads/pin_video.mp4"
+                    v_bytes = requests.get(media_url, headers=HEADERS, timeout=60).content
+                    f_path = f"downloads/pin_video_{uuid.uuid4().hex[:8]}.mp4"
                     with open(f_path, "wb") as f:
                         f.write(v_bytes)
-                    with open(f_path, "rb") as video:
-                        bot.send_video(message.chat.id, video, caption=BOT_CAPTION)
-                    if os.path.exists(f_path):
-                        os.remove(f_path)
+                    try:
+                        tg_call(_send_video_file, message.chat.id, f_path)
+                    finally:
+                        if os.path.exists(f_path):
+                            os.remove(f_path)
                     return
                 else:
                     bot.send_chat_action(message.chat.id, 'upload_photo')
                     i_bytes = requests.get(media_url, headers=HEADERS, timeout=30).content
-                    f_path = "downloads/pin_photo.jpg"
+                    f_path = f"downloads/pin_photo_{uuid.uuid4().hex[:8]}.jpg"
                     with open(f_path, "wb") as f:
                         f.write(i_bytes)
                     with open(f_path, "rb") as photo:
@@ -1220,9 +1688,11 @@ def handle_download(message):
     ydl_opts = {
         'format': 'best[ext=mp4]/best',
         'outtmpl': 'downloads/%(id)s.%(ext)s',
-        'max_filesize': 50 * 1024 * 1024,
+        'max_filesize': MAX_DOWNLOAD_BYTES,      # bigger than 50 MB is fine: it is compressed before sending
         'nocheckcertificate': True,
         'quiet': True,
+        'retries': 3,
+        'socket_timeout': 30,
         'http_headers': HEADERS
     }
 
@@ -1286,6 +1756,7 @@ def handle_download(message):
 
     except Exception as e:
         print(f"[SERVER LOG] Download failed for {raw_url}: {str(e)}")
+        errors.append(f"yt-dlp: {str(e)[:250]}")
 
         # Whatever was downloaded must not be left behind on the server
         for f_path in downloaded_files:
@@ -1306,23 +1777,11 @@ def handle_download(message):
 
         # yt-dlp cannot read photo posts (TikTok photos, Facebook photos, Instagram image posts...),
         # so before giving up try the photo engines: FxTwitter (X), gallery-dl, Instagram embed, page preview.
-        if try_photo_engines(message.chat.id, raw_url, resolved_url):
+        if try_photo_engines(message.chat.id, raw_url, resolved_url, errors):
             return
 
-        bot.send_chat_action(message.chat.id, 'typing')
-        bot.reply_to(
-            message,
-            "⚠️ <b>Incorrect or Unavailable Link!</b>\n\n"
-            "The link you provided is incorrect, expired, private, or cannot be processed right now.\n\n"
-            "Please check your link and make sure you copy a valid URL from:\n"
-            "• <b>TikTok</b>\n"
-            "• <b>Instagram</b>\n"
-            "• <b>Facebook</b>\n"
-            "• <b>Pinterest</b>\n"
-            "• <b>Snapchat</b>\n"
-            "• <b>X (Twitter)</b>",
-            parse_mode="HTML"
-        )
+        # Everything failed. Only now tell the user - without blaming their link (see report_failure).
+        report_failure(message, raw_url, errors)
 
 # --- STARTUP SYNC & BOT POLLING ---
 keep_alive()

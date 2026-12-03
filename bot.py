@@ -72,6 +72,29 @@ def add_instagram_session_cookie():
 
 add_instagram_session_cookie()
 
+
+def add_tiktok_session_cookie():
+    """OPTIONAL: some TikTok videos ('may not be comfortable for some audiences', age-restricted ones) can only be
+    opened by a logged-in visitor. Put the value of the 'sessionid' cookie of a (spare) TikTok account in the
+    TIKTOK_SESSIONID environment variable and yt-dlp, gallery-dl and the TikTok page reader will use it."""
+    session_id = (os.environ.get("TIKTOK_SESSIONID") or "").strip().strip('"').strip("'")
+    if not session_id:
+        return
+    existing = ""
+    if os.path.exists("cookies.txt"):
+        with open("cookies.txt", "r", errors="ignore") as cf:
+            existing = cf.read()
+    if not existing.lstrip().startswith("#"):
+        existing = "# Netscape HTTP Cookie File\n" + existing
+    if not existing.endswith("\n"):
+        existing += "\n"
+    with open("cookies.txt", "w") as cf:
+        cf.write(existing + f".tiktok.com\tTRUE\t/\tTRUE\t2000000000\tsessionid\t{session_id}\n"
+                            f".tiktok.com\tTRUE\t/\tTRUE\t2000000000\tsessionid_ss\t{session_id}\n")
+
+
+add_tiktok_session_cookie()
+
 # --- KEEP ALIVE WEB SERVER (For 24/7 Cloud Hosting) ---
 app = Flask('')
 
@@ -495,13 +518,27 @@ def send_photo_urls(chat_id, image_urls):
 # --- PHOTO SOURCES -------------------------------------------------------------------
 def tikwm_lookup(raw_url):
     """Asks TikWM about a TikTok post. Its free API allows ~1 request/second, so wait and retry if it says 'limit'."""
+    # TikWM is a free shared service: it sometimes answers "limit", times out or sends an empty/HTML page for a moment
+    # and then works on the very next try. So be patient: up to 5 tries for those temporary problems (alternating
+    # between its GET and POST forms) and 2 tries for any other answer. A failed request is reported in res["msg"].
     res = {}
-    for attempt in range(4):
-        res = requests.get("https://www.tikwm.com/api/", params={'url': raw_url}, headers=HEADERS, timeout=30).json()
+    for attempt in range(5):
+        try:
+            if attempt % 2 == 0:
+                r = requests.get("https://www.tikwm.com/api/", params={'url': raw_url, 'hd': 1}, headers=HEADERS, timeout=30)
+            else:
+                r = requests.post("https://www.tikwm.com/api/", data={'url': raw_url, 'hd': 1}, headers=HEADERS, timeout=30)
+            res = r.json()
+            if not isinstance(res, dict):
+                res = {"code": -1, "msg": "unexpected answer"}
+        except Exception as e:
+            res = {"code": -1, "msg": f"request failed: {str(e)[:80]}"}
         if res.get("code") == 0 and "data" in res:
             return res
-        if "limit" in str(res.get("msg", "")).lower() and attempt < 3:
-            time.sleep(1.5)
+        msg = str(res.get("msg", "")).lower()
+        temporary = (not msg) or "limit" in msg or "request failed" in msg or "unexpected" in msg
+        if attempt < (4 if temporary else 1):
+            time.sleep(1.5 + attempt)
             continue
         break
     return res
@@ -1023,6 +1060,10 @@ def fetch_tiktok_page_media(url, work_dir):
     """TikTok engine #2 (no third-party service): open the TikTok page like a browser and take the video / photos
     straight from it. Works for videos whose download button is switched off."""
     session = requests.Session()
+    tt_session = (os.environ.get("TIKTOK_SESSIONID") or "").strip().strip('"').strip("'")
+    if tt_session:                                  # optional login, lets the page reader open age-gated videos
+        session.cookies.set("sessionid", tt_session, domain=".tiktok.com")
+        session.cookies.set("sessionid_ss", tt_session, domain=".tiktok.com")
     videos, images, last_err = [], [], None
     for headers in (DESKTOP_HEADERS, MOBILE_HEADERS):
         try:
@@ -1219,9 +1260,31 @@ def send_from_engine(chat_id, name, engine, errors=None, action='upload_video'):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def report_failure(message, raw_url, errors):
-    """The 'could not download' reply. Honest wording: a failure is NOT automatically the user's fault, so it no
-    longer claims the link is incorrect. The admin gets the technical reasons so the real cause can be fixed."""
+ADMIN_ALERTS = os.environ.get("ADMIN_ALERTS", "1") != "0"     # set ADMIN_ALERTS=0 on Render to stop the failure reports
+ALERT_COOLDOWN = 1800                                           # the same link is reported to the admin once per 30 min
+_alerted = {}
+
+
+def explain_failure(errors):
+    """Turns the raw engine errors into a plain-words guess of what is wrong, for the admin report."""
+    text = " ".join(errors).lower()
+    hints = []
+    if "log in for access" in text or "comfortable for some audiences" in text:
+        hints.append("TikTok wants a login for this video -> set TIKTOK_SESSIONID on Render (spare account).")
+    if "instagram" in text and ("400" in text or "login" in text or "rate-limit" in text or "401" in text):
+        hints.append("Instagram is refusing the server -> refresh INSTAGRAM_SESSIONID (copy a NEW sessionid from a "
+                     "logged-in browser) and test with /igtest.")
+    if "request failed" in text or "limit" in text:
+        hints.append("TikWM (free service) was busy or unreachable.")
+    if "private" in text or "removed" in text or "not available" in text or "unavailable" in text or "404" in text:
+        hints.append("The video may really be private or deleted.")
+    return hints
+
+
+def report_failure(message, raw_url, errors, tries=1):
+    """The 'could not download' reply. Honest wording: a failure is NOT automatically the user's fault, so it never
+    claims the link is incorrect. It is only used after every engine failed on every automatic try. The admin gets ONE
+    short report per link (with a plain-words guess of the cause) so the real problem can be fixed."""
     try:
         bot.send_chat_action(message.chat.id, 'typing')
     except Exception:
@@ -1229,17 +1292,35 @@ def report_failure(message, raw_url, errors):
     bot.reply_to(
         message,
         "😕 <b>I couldn't get this one right now.</b>\n\n"
-        "Your link looks fine. The platform sometimes blocks my server for a moment, or the video was removed or is "
+        "The link looks fine. The platform may be blocking my server for a moment, or the video was removed or is "
         "private.\n\n"
-        "🔄 Please send the same link again in a minute. If it still fails, the admin has been told and will fix it.",
+        "🔄 Please send the same link again in a minute.",
         parse_mode="HTML"
     )
-    if ADMIN_ID:
-        try:
-            details = "\n".join(errors[-10:]) if errors else "(no engine reported an error)"
-            bot.send_message(ADMIN_ID, f"🔧 Download failed\n🔗 {raw_url}\n\n{details}"[:3800])
-        except Exception:
-            pass
+    if not (ADMIN_ID and ADMIN_ALERTS):
+        return
+    now = time.time()
+    key = raw_url.split("?")[0]
+    for k in [k for k, t in _alerted.items() if now - t > ALERT_COOLDOWN]:
+        _alerted.pop(k, None)
+    if key in _alerted:
+        return
+    _alerted[key] = now
+    try:
+        lines, seen = [], set()
+        for e in errors:
+            e = re.sub(r'https?://\S+', '', e.replace("ERROR: ", "")).strip()[:140]
+            if e and e not in seen and not e.startswith("---"):
+                seen.add(e)
+                lines.append("• " + e)
+        hints = explain_failure(errors)
+        text = f"🔧 Failed after {tries} tries\n🔗 {raw_url}\n\n"
+        if hints:
+            text += "Likely cause:\n" + "\n".join("→ " + h for h in hints) + "\n\n"
+        text += "Details:\n" + ("\n".join(lines[-8:]) if lines else "(no engine reported an error)")
+        bot.send_message(ADMIN_ID, text[:3800], disable_web_page_preview=True)
+    except Exception:
+        pass
 
 
 def try_photo_engines(chat_id, raw_url, resolved_url, errors=None):
@@ -1457,10 +1538,51 @@ def instagram_test(message):
     bot.send_message(message.chat.id, "\n".join(lines))
 
 # --- MEDIA DOWNLOAD HANDLER ---
+# Many failures are temporary (a free service is busy, a platform blocks the server for a few seconds) and the same link
+# works a moment later. So when every engine failed, the whole download is quietly tried again before the user is told
+# anything. Seconds to wait before the 2nd / 3rd try:
+RETRY_DELAYS_TIKTOK_SNAPCHAT = (4, 8)      # these two depend on flaky free services, so they get 3 tries
+RETRY_DELAYS_OTHER = (4,)                  # everything else gets 2 tries (their failures are rarely temporary)
+RETRY_DELAYS = None                        # (tests can force a value here)
+
+
 @bot.message_handler(func=lambda message: True)
 def handle_download(message):
     save_user(message.chat.id)
-    
+
+    text = (message.text or "")
+    low = text.lower()
+    delays = RETRY_DELAYS
+    if delays is None:
+        delays = RETRY_DELAYS_TIKTOK_SNAPCHAT if ("tiktok.com" in low or "snapchat.com" in low) else RETRY_DELAYS_OTHER
+    tries = len(delays) + 1
+
+    link = re.search(r'https?://\S+', text)
+    link = link.group(0).rstrip('.,;)]}>"\'') if link else text.strip()
+    errors = []
+    for attempt in range(tries):
+        final = attempt == tries - 1
+        errors.append(f"--- try {attempt + 1} ---")
+        try:
+            outcome = _download_once(message, errors)
+        except Exception as e:
+            # Something unexpected. Do not retry (part of it may already have been sent): just tell the user honestly.
+            print(f"[HANDLER] unexpected error for {link}: {e}")
+            errors.append(f"crash: {str(e)[:200]}")
+            report_failure(message, link, errors, attempt + 1)
+            return
+        if outcome != 'failed':
+            return
+        if final:
+            report_failure(message, link, [e for e in errors], tries)
+            return
+        print(f"[RETRY] try {attempt + 1} of {tries} failed for {link}, trying again in {delays[attempt]}s")
+        time.sleep(delays[attempt])
+
+
+def _download_once(message, errors):
+    """One complete pass over all engines. Returns 'failed' when nothing could be sent (the caller then retries or
+    reports), anything else means the user was answered (media sent, or a message such as 'unsupported link')."""
     raw_url = message.text.strip()
 
     # Share buttons often add text around the link (e.g. "Check out this post https://vt.tiktok.com/..."),
@@ -1524,8 +1646,6 @@ def handle_download(message):
 
     if not os.path.exists('downloads'):
         os.makedirs('downloads')
-
-    errors = []     # what each engine said when it failed - shown to the admin if everything fails (see report_failure)
 
     # --- TIKTOK BULLETPROOF ENGINE (TIKWM -> TIKTOK PAGE READER -> YT-DLP -> BROWSER-MODE YT-DLP -> GALLERY-DL) ---
     if "tiktok.com" in url or "vt.tiktok.com" in url or "vm.tiktok.com" in url:
@@ -1616,8 +1736,7 @@ def handle_download(message):
         # the plain yt-dlp attempt that just failed, so for TikTok everything ends here.
         if try_photo_engines(message.chat.id, raw_url, resolved_url, errors):
             return
-        report_failure(message, raw_url, errors)
-        return
+        return 'failed'
 
     # --- SNAPCHAT ENGINE (Spotlight, shared snaps, stories): read the public page first, then the generic engines ---
     if "snapchat.com" in url or "snap.com" in url:
@@ -1780,8 +1899,8 @@ def handle_download(message):
         if try_photo_engines(message.chat.id, raw_url, resolved_url, errors):
             return
 
-        # Everything failed. Only now tell the user - without blaming their link (see report_failure).
-        report_failure(message, raw_url, errors)
+        # Everything failed on this pass: handle_download retries, and only reports after the last try.
+        return 'failed'
 
 # --- STARTUP SYNC & BOT POLLING ---
 keep_alive()

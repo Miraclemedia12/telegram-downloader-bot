@@ -1,6 +1,7 @@
 pyTelegramBotAPI
-yt-dlp
+yt-dlp[default]
 gallery-dl
+curl_cffi
 requests
 Flask
 Pillow

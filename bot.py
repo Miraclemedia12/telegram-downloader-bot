@@ -185,7 +185,7 @@ def get_all_users():
 def unshorten_url(url):
     """Expands short links like pin.it cleanly."""
     try:
-        response = requests.get(url, headers=HEADERS, allow_redirects=True, timeout=30)
+        response = requests.get(url, headers=HEADERS, allow_redirects=True, timeout=10)
         final = response.url
         # Some sites bounce server visitors to a login / captcha page. That address is useless, so keep the real link.
         if any(k in final.lower() for k in ("/login", "captcha", "/verify", "accounts/login")):
@@ -516,31 +516,105 @@ def send_photo_urls(chat_id, image_urls):
 
 
 # --- PHOTO SOURCES -------------------------------------------------------------------
+def _tikwm_ok(res):
+    return isinstance(res, dict) and res.get("code") == 0 and "data" in res
+
+
+def _tikwm_call(host, url):
+    try:
+        res = requests.get(f"https://{host}/api/", params={'url': url}, headers=HEADERS, timeout=10).json()
+        return res if isinstance(res, dict) else {"code": -1, "msg": "unexpected answer"}
+    except Exception as e:
+        return {"code": -1, "msg": f"request failed: {str(e)[:80]}"}
+
+
 def tikwm_lookup(raw_url):
     """Asks TikWM about a TikTok post. Its free API allows ~1 request/second, so wait and retry if it says 'limit'."""
-    # TikWM is a free shared service: it sometimes answers "limit", times out or sends an empty/HTML page for a moment
-    # and then works on the very next try. So be patient: up to 5 tries for those temporary problems (alternating
-    # between its GET and POST forms) and 2 tries for any other answer. A failed request is reported in res["msg"].
+    # FAST on purpose: one plain request like the original bot (10 s timeout). Only two quick extra chances:
+    # when TikWM says 'limit' wait ~1 s and ask again, and when it gives an empty / broken answer or does not
+    # answer at all, ask its second web address (tikwm.com without www). A failed request is reported in res["msg"].
+    res = _tikwm_call("www.tikwm.com", raw_url)
+    if _tikwm_ok(res):
+        return res
+    msg = str(res.get("msg", "")).lower()
+    if "limit" in msg:
+        time.sleep(1.2)
+        return _tikwm_call("www.tikwm.com", raw_url)
+    if (not msg) or "request failed" in msg or "unexpected" in msg:
+        return _tikwm_call("tikwm.com", raw_url)
+    return res                                # a real answer such as 'url parsing failed' will not change on a 2nd try
+
+
+def _find_key(obj, key):
+    """First value stored under `key` anywhere inside nested dicts/lists (the answer's nesting differs between APIs)."""
+    if isinstance(obj, dict):
+        if key in obj and isinstance(obj[key], dict):
+            return obj[key]
+        for v in obj.values():
+            found = _find_key(v, key)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_key(v, key)
+            if found is not None:
+                return found
+    return None
+
+
+RAPID_TIKTOK_HOSTS = ("tiktok-scraper7.p.rapidapi.com",     # 'TikTok Scraper' by TikWM  (free plan: 300 requests/month)
+                      "tiktok-api23.p.rapidapi.com")        # 'TikTok API' by Lundehund   (free plan: 100 requests/month)
+
+
+def _rapid_tiktok_one(host, url, resolved_url):
+    """Asks ONE RapidAPI TikTok service and returns TikWM's format {"code":0,"data":{...}} (or code -1 + msg)."""
+    headers = {"x-rapidapi-host": host, "x-rapidapi-key": RAPIDAPI_KEY}
+    try:
+        if "scraper7" in host:                      # TikWM's own RapidAPI: answers exactly like TikWM
+            r = requests.get(f"https://{host}/", params={'url': url, 'hd': 1}, headers=headers, timeout=12)
+        else:                                       # TikTok API (Lundehund): needs the video id, answers in TikTok's format
+            m = re.search(r'/(?:video|photo)/(\d{8,})', (resolved_url or "") + " " + url)
+            if not m:
+                return {"code": -1, "msg": "no video id in the link"}
+            r = requests.get(f"https://{host}/api/post/detail", params={'videoId': m.group(1)}, headers=headers, timeout=12)
+        if r.status_code in (401, 403):
+            return {"code": -1, "msg": f"said {r.status_code} (not subscribed, wrong key, or monthly limit used up)"}
+        if r.status_code == 429:
+            return {"code": -1, "msg": "said 429 (rate or monthly limit reached)"}
+        data = r.json()
+        if "scraper7" in host:
+            return data if isinstance(data, dict) else {"code": -1, "msg": "unexpected answer"}
+        item = _find_key(data, "itemStruct")
+        if not item:
+            return {"code": -1, "msg": "no video data in the answer"}
+        videos, images = _tiktok_item_media(item)
+        if images:
+            return {"code": 0, "data": {"images": [urls[0] for urls in images if urls]}}
+        if videos:
+            return {"code": 0, "data": {"play": videos[0], "hdplay": videos[1] if len(videos) > 1 else None,
+                                        "wmplay": videos[2] if len(videos) > 2 else None}}
+        return {"code": -1, "msg": "answer had no playable video"}
+    except Exception as e:
+        return {"code": -1, "msg": f"request failed: {str(e)[:80]}"}
+
+
+def tiktok_rapidapi_lookup(url, resolved_url=None, errors=None):
+    """OPTIONAL backups for TikTok, used ONLY when RAPIDAPI_KEY is set and TikWM / the TikTok page / yt-dlp all failed
+    (so the free monthly quotas are only spent when they can help). It asks the services in order and moves on to the
+    next one when a service fails or its quota is used up. One RapidAPI key works for every API you subscribed to
+    (the same RAPIDAPI_KEY as Pinterest). TIKTOK_API_HOST can override the list (comma separated). Never raises."""
+    if not RAPIDAPI_KEY:
+        return {}
+    hosts = [h.strip() for h in (os.environ.get("TIKTOK_API_HOST") or "").split(",") if h.strip()] or list(RAPID_TIKTOK_HOSTS)
+    clean = (resolved_url or "").split("?")[0]
+    first_url = clean if ("/video/" in clean or "/photo/" in clean) else url      # long tracking part removed
     res = {}
-    for attempt in range(5):
-        try:
-            if attempt % 2 == 0:
-                r = requests.get("https://www.tikwm.com/api/", params={'url': raw_url, 'hd': 1}, headers=HEADERS, timeout=30)
-            else:
-                r = requests.post("https://www.tikwm.com/api/", data={'url': raw_url, 'hd': 1}, headers=HEADERS, timeout=30)
-            res = r.json()
-            if not isinstance(res, dict):
-                res = {"code": -1, "msg": "unexpected answer"}
-        except Exception as e:
-            res = {"code": -1, "msg": f"request failed: {str(e)[:80]}"}
-        if res.get("code") == 0 and "data" in res:
+    for host in hosts:
+        res = _rapid_tiktok_one(host, first_url, resolved_url)
+        if _tikwm_ok(res):
             return res
-        msg = str(res.get("msg", "")).lower()
-        temporary = (not msg) or "limit" in msg or "request failed" in msg or "unexpected" in msg
-        if attempt < (4 if temporary else 1):
-            time.sleep(1.5 + attempt)
-            continue
-        break
+        if errors is not None:
+            errors.append(f"RapidAPI {host.split('.')[0]}: {str(res.get('msg', 'no answer'))[:100]}")
     return res
 
 
@@ -579,6 +653,8 @@ def run_gallery_dl(url, work_dir, timeout=150):
     low_url = url.lower()
     if ("instagram.com" in low_url or "instagr.am" in low_url) and not instagram_cookies_present():
         timeout = min(timeout, 25)      # without a login Instagram just stalls gallery-dl, so do not wait 150 s
+    elif "instagram.com" not in low_url and "instagr.am" not in low_url:
+        timeout = min(timeout, 45)      # every other site answers within seconds or not at all
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     files = list_media_files(work_dir)
     if not files:
@@ -1036,6 +1112,12 @@ def parse_tiktok_page(page):
     if not isinstance(item, dict):
         return videos, images
 
+    return _tiktok_item_media(item)
+
+
+def _tiktok_item_media(item):
+    """(video_urls, image_url_lists) of one TikTok post in TikTok's own JSON format (page data or RapidAPI answer)."""
+    videos, images = [], []
     post = item.get("imagePost")
     if isinstance(post, dict):
         for im in post.get("images") or []:
@@ -1067,7 +1149,7 @@ def fetch_tiktok_page_media(url, work_dir):
     videos, images, last_err = [], [], None
     for headers in (DESKTOP_HEADERS, MOBILE_HEADERS):
         try:
-            r = session.get(url, headers=headers, timeout=30, allow_redirects=True)
+            r = session.get(url, headers=headers, timeout=12, allow_redirects=True)
             videos, images = parse_tiktok_page(r.text)
         except Exception as e:
             last_err = e
@@ -1091,21 +1173,30 @@ def fetch_tiktok_page_media(url, work_dir):
 
 
 def tikwm_lookup_any(raw_url, resolved_url):
-    """TikWM lookup that tries the link as the user sent it, the expanded link, and the expanded link without the
-    tracking part (?_r=1&u_code=...). Never raises."""
-    candidates = []
-    for c in (raw_url, resolved_url, (resolved_url or "").split("?")[0]):
-        if c and c not in candidates:
-            candidates.append(c)
+    """TikWM lookup. A long copied link (with ?_r=1&u_code=... tracking) is cleaned first; a short link is sent as it is
+    (exactly like the original bot). The other form is only tried when TikWM really rejected the first one - NOT when
+    TikWM was merely busy, because asking again then just makes the throttling worse. Never raises."""
+    clean = (resolved_url or "").split("?")[0]
+    if "?" in raw_url and "/video/" in clean:
+        order = [clean, raw_url]
+    else:
+        order = [raw_url, clean if "/video/" in clean else None]
     res = {}
-    for cand in candidates:
+    tried = []
+    for cand in order:
+        if not cand or cand in tried:
+            continue
+        tried.append(cand)
         try:
             res = tikwm_lookup(cand)
         except Exception as e:
             print(f"[TIKWM] lookup failed for {cand}: {e}")
-            continue
+            return {"code": -1, "msg": f"request failed: {str(e)[:80]}"}
         if res.get("code") == 0 and "data" in res:
             return res
+        msg = str(res.get("msg", "")).lower()
+        if (not msg) or "limit" in msg or "request failed" in msg or "unexpected" in msg:
+            break                       # TikWM busy / unreachable: another link form will not help
     return res
 
 
@@ -1150,7 +1241,7 @@ def fetch_snapchat_media(url, work_dir):
     stories, videos, images, last_err = [], [], [], None
     for headers in (DESKTOP_HEADERS, LINK_PREVIEW_HEADERS, MOBILE_HEADERS):
         try:
-            r = session.get(url, headers=headers, timeout=30, allow_redirects=True)
+            r = session.get(url, headers=headers, timeout=12, allow_redirects=True)
         except Exception as e:
             last_err = e
             continue
@@ -1189,7 +1280,7 @@ def fetch_page_video(url, work_dir):
     """Last resort for any public page (Facebook, Pinterest, ...): the video the page offers to link previews."""
     for headers in (LINK_PREVIEW_HEADERS, DESKTOP_HEADERS):
         try:
-            r = requests.get(url, headers=headers, timeout=30, allow_redirects=True)
+            r = requests.get(url, headers=headers, timeout=12, allow_redirects=True)
         except Exception:
             continue
         stories, videos, _images = parse_page_media(r.text)
@@ -1215,8 +1306,8 @@ def run_ytdlp_browser_mode(url, work_dir):
         'nocheckcertificate': True,
         'quiet': True,
         'no_warnings': True,
-        'retries': 3,
-        'socket_timeout': 30,
+        'retries': 1,
+        'socket_timeout': 15,
         'http_headers': HEADERS,
     }
     if os.path.exists('cookies.txt'):
@@ -1260,7 +1351,58 @@ def send_from_engine(chat_id, name, engine, errors=None, action='upload_video'):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-ADMIN_ALERTS = os.environ.get("ADMIN_ALERTS", "1") != "0"     # set ADMIN_ALERTS=0 on Render to stop the failure reports
+def is_temporary_tikwm_answer(msg):
+    msg = (msg or "").lower()
+    return (not msg) or "limit" in msg or "request failed" in msg or "unexpected" in msg or "no answer" in msg
+
+
+def is_hard_block(msg):
+    """True when an error means the platform clearly refuses this video (region lock, private, removed, login wall).
+    Trying more engines of the same kind would only waste the user's time."""
+    msg = (msg or "").lower()
+    return any(k in msg for k in ("region locked", "status code 10231", "status code 10204", "status code 10222",
+                                  "not available in your country", "video not available", "log in for access",
+                                  "private", "has been removed", "been deleted", "this video is unavailable"))
+
+
+def send_tikwm_result(chat_id, res, errors):
+    """Sends what TikWM (or its RapidAPI twin) found: a photo slideshow or the video. True = the user received it."""
+    data = res["data"]
+
+    # Handle TikTok photo slideshows: shows "sending photo...", then sends ALL photos.
+    # (Telegram albums hold max 10 pictures, so long slideshows are sent as several albums in order.)
+    if data.get("images"):
+        try:
+            send_photo_urls(chat_id, [u if u.startswith("http") else "https://www.tikwm.com" + u for u in data["images"]])
+            return True
+        except Exception as e:
+            errors.append(f"TikWM photos: {str(e)[:150]}")
+            return False
+
+    # Handle TikTok videos. Every address is tried (no-watermark, HD, then watermarked as a last resort - a video with a
+    # small watermark beats an error). Each download is checked to be a real video, in its own temp folder.
+    video_urls = []
+    for key in ("play", "hdplay", "wmplay"):
+        u = data.get(key)
+        if u:
+            video_urls.append(u if u.startswith("http") else "https://www.tikwm.com" + u)
+    work_dir = tempfile.mkdtemp(prefix="tt_", dir="downloads")
+    try:
+        for video_url in video_urls:
+            try:
+                dl_headers = DESKTOP_HEADERS if "tikwm.com" in video_url else dict(DESKTOP_HEADERS, Referer="https://www.tiktok.com/")
+                path = fetch_video_file(video_url, work_dir, 1, headers=dl_headers)
+                tg_call(_send_video_file, chat_id, path)
+                return True
+            except Exception as v_err:
+                print(f"TikWM video address failed ({video_url[:80]}): {v_err}")
+                errors.append(f"TikWM video: {str(v_err)[:150]}")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    return False
+
+
+ADMIN_ALERTS = os.environ.get("ADMIN_ALERTS", "0") == "1"     # OFF by default. Set ADMIN_ALERTS=1 on Render only when you want failure reports in your DM
 ALERT_COOLDOWN = 1800                                           # the same link is reported to the admin once per 30 min
 _alerted = {}
 
@@ -1269,19 +1411,25 @@ def explain_failure(errors):
     """Turns the raw engine errors into a plain-words guess of what is wrong, for the admin report."""
     text = " ".join(errors).lower()
     hints = []
-    if "log in for access" in text or "comfortable for some audiences" in text:
+    if "region locked" in text or "10231" in text:
+        hints.append("TikTok refuses this video in the SERVER's country (region lock). Only TikWM / RapidAPI (other "
+                     "countries) can get it, so check the TikWM line below. Setting RAPIDAPI_KEY + the TikTok Scraper "
+                     "plan gives a second source; changing the Render region can also help.")
+    elif "log in for access" in text or "comfortable for some audiences" in text:
         hints.append("TikTok wants a login for this video -> set TIKTOK_SESSIONID on Render (spare account).")
+    if "tikwm: request failed" in text or "tikwm: unexpected" in text or "expecting value" in text:
+        hints.append("TikWM gave an empty answer (it is busy, or throttling this server's IP).")
+    elif "tikwm" in text and "limit" in text:
+        hints.append("TikWM said 'limit' (too many requests from this server).")
     if "instagram" in text and ("400" in text or "login" in text or "rate-limit" in text or "401" in text):
         hints.append("Instagram is refusing the server -> refresh INSTAGRAM_SESSIONID (copy a NEW sessionid from a "
                      "logged-in browser) and test with /igtest.")
-    if "request failed" in text or "limit" in text:
-        hints.append("TikWM (free service) was busy or unreachable.")
-    if "private" in text or "removed" in text or "not available" in text or "unavailable" in text or "404" in text:
+    if not hints and ("private" in text or "removed" in text or "unavailable" in text or "404" in text):
         hints.append("The video may really be private or deleted.")
     return hints
 
 
-def report_failure(message, raw_url, errors, tries=1):
+def report_failure(message, raw_url, errors):
     """The 'could not download' reply. Honest wording: a failure is NOT automatically the user's fault, so it never
     claims the link is incorrect. It is only used after every engine failed on every automatic try. The admin gets ONE
     short report per link (with a plain-words guess of the cause) so the real problem can be fixed."""
@@ -1314,7 +1462,7 @@ def report_failure(message, raw_url, errors, tries=1):
                 seen.add(e)
                 lines.append("• " + e)
         hints = explain_failure(errors)
-        text = f"🔧 Failed after {tries} tries\n🔗 {raw_url}\n\n"
+        text = f"🔧 Download failed\n🔗 {raw_url}\n\n"
         if hints:
             text += "Likely cause:\n" + "\n".join("→ " + h for h in hints) + "\n\n"
         text += "Details:\n" + ("\n".join(lines[-8:]) if lines else "(no engine reported an error)")
@@ -1335,7 +1483,7 @@ def try_photo_engines(chat_id, raw_url, resolved_url, errors=None):
     if is_x:
         engines.append(("FxTwitter", lambda d: fetch_twitter_media(resolved_url, d)))
     engines.append(("gallery-dl", lambda d: run_gallery_dl(resolved_url, d)))
-    if raw_url != resolved_url:
+    if raw_url != resolved_url and "tiktok.com" not in low:      # same TikTok post either way: do not run it twice
         engines.append(("gallery-dl (original link)", lambda d: run_gallery_dl(raw_url, d)))
     if is_instagram:
         engines.append(("Instagram embed", lambda d: fetch_instagram_embed(resolved_url, d)))
@@ -1351,7 +1499,7 @@ def try_photo_engines(chat_id, raw_url, resolved_url, errors=None):
 
     # yt-dlp pretending to be a real browser: first extra try for everything except Instagram/X (which have their own
     # tuned engines above) and TikTok photo posts (yt-dlp cannot read those at all).
-    if not is_instagram and not is_x and "/photo/" not in low:
+    if not is_instagram and not is_x and "/photo/" not in low and not is_hard_block(" ".join((errors or [])[-3:])):
         engines.insert(0, ("yt-dlp (browser mode)", lambda d: run_ytdlp_browser_mode(raw_url, d)))
 
     tried_engines = []      # engines already used for this link, so the "more slides?" check never repeats them
@@ -1538,51 +1686,54 @@ def instagram_test(message):
     bot.send_message(message.chat.id, "\n".join(lines))
 
 # --- MEDIA DOWNLOAD HANDLER ---
-# Many failures are temporary (a free service is busy, a platform blocks the server for a few seconds) and the same link
-# works a moment later. So when every engine failed, the whole download is quietly tried again before the user is told
-# anything. Seconds to wait before the 2nd / 3rd try:
-RETRY_DELAYS_TIKTOK_SNAPCHAT = (4, 8)      # these two depend on flaky free services, so they get 3 tries
-RETRY_DELAYS_OTHER = (4,)                  # everything else gets 2 tries (their failures are rarely temporary)
-RETRY_DELAYS = None                        # (tests can force a value here)
-
-
+# One pass over the engines, fast. (An earlier version repeated the whole pass 2-3 times, which made failing links take
+# minutes - removed.) The ONLY repeat left: if a pass is cut short by a network error such as "Connection aborted"
+# (a hiccup between the server and a site/Telegram, not a problem with the link) it is run once more after 2 seconds.
 @bot.message_handler(func=lambda message: True)
 def handle_download(message):
     save_user(message.chat.id)
 
     text = (message.text or "")
-    low = text.lower()
-    delays = RETRY_DELAYS
-    if delays is None:
-        delays = RETRY_DELAYS_TIKTOK_SNAPCHAT if ("tiktok.com" in low or "snapchat.com" in low) else RETRY_DELAYS_OTHER
-    tries = len(delays) + 1
-
     link = re.search(r'https?://\S+', text)
     link = link.group(0).rstrip('.,;)]}>"\'') if link else text.strip()
     errors = []
-    for attempt in range(tries):
-        final = attempt == tries - 1
-        errors.append(f"--- try {attempt + 1} ---")
+    for attempt in range(2):
         try:
             outcome = _download_once(message, errors)
+        except OSError as e:                       # includes requests' ConnectionError / Timeout ("Connection aborted")
+            print(f"[HANDLER] network error for {link}: {e}")
+            if attempt == 0:
+                errors.append(f"network error, retrying: {str(e)[:120]}")
+                time.sleep(2)
+                continue
+            errors.append(f"crash: {_crash_where(e)}")
+            report_failure(message, link, errors)
+            return
         except Exception as e:
-            # Something unexpected. Do not retry (part of it may already have been sent): just tell the user honestly.
+            # Something unexpected. Do not retry (part of it may already have been sent): tell the user honestly,
+            # and tell the admin exactly where it crashed.
             print(f"[HANDLER] unexpected error for {link}: {e}")
-            errors.append(f"crash: {str(e)[:200]}")
-            report_failure(message, link, errors, attempt + 1)
+            errors.append(f"crash: {_crash_where(e)}")
+            report_failure(message, link, errors)
             return
-        if outcome != 'failed':
-            return
-        if final:
-            report_failure(message, link, [e for e in errors], tries)
-            return
-        print(f"[RETRY] try {attempt + 1} of {tries} failed for {link}, trying again in {delays[attempt]}s")
-        time.sleep(delays[attempt])
+        if outcome == 'failed':
+            report_failure(message, link, errors)
+        return
+
+
+def _crash_where(e):
+    """'ValueError: text (in function_name line 123)' - so the admin report shows where an unexpected error happened."""
+    try:
+        import traceback
+        last = traceback.extract_tb(e.__traceback__)[-1]
+        return f"{type(e).__name__}: {str(e)[:120]} (in {last.name}, line {last.lineno})"
+    except Exception:
+        return f"{type(e).__name__}: {str(e)[:150]}"
 
 
 def _download_once(message, errors):
-    """One complete pass over all engines. Returns 'failed' when nothing could be sent (the caller then retries or
-    reports), anything else means the user was answered (media sent, or a message such as 'unsupported link')."""
+    """One complete pass over the engines. Returns 'failed' when nothing could be sent (the caller then reports it),
+    anything else means the user was answered (media sent, or a message such as 'unsupported link')."""
     raw_url = message.text.strip()
 
     # Share buttons often add text around the link (e.g. "Check out this post https://vt.tiktok.com/..."),
@@ -1647,53 +1798,28 @@ def _download_once(message, errors):
     if not os.path.exists('downloads'):
         os.makedirs('downloads')
 
-    # --- TIKTOK BULLETPROOF ENGINE (TIKWM -> TIKTOK PAGE READER -> YT-DLP -> BROWSER-MODE YT-DLP -> GALLERY-DL) ---
+    # --- TIKTOK ENGINE: TikWM first (one fast request, like the original bot) -> TikTok page -> yt-dlp ---
+    # Every step has a short time limit and nothing is repeated that cannot work, so a failing link is given up on
+    # in seconds instead of minutes.
     if "tiktok.com" in url or "vt.tiktok.com" in url or "vm.tiktok.com" in url:
+        t0 = time.time()
         try:
             bot.send_chat_action(message.chat.id, 'upload_video')
-            res = tikwm_lookup_any(raw_url, resolved_url)   # retries automatically if TikWM's free API says "too many requests"
+        except Exception:
+            pass
 
-            if res.get("code") == 0 and "data" in res:
-                data = res["data"]
+        tikwm_busy = False
+        res = tikwm_lookup_any(raw_url, resolved_url)
+        if not _tikwm_ok(res):
+            tikwm_msg = str(res.get("msg", "no answer"))
+            errors.append(f"TikWM: {tikwm_msg[:150]}")
+            tikwm_busy = is_temporary_tikwm_answer(tikwm_msg)
+        if _tikwm_ok(res) and send_tikwm_result(message.chat.id, res, errors):
+            return
 
-                # Handle TikTok photo slideshows: shows "sending photo...", then sends ALL photos.
-                # (Telegram albums hold max 10 pictures, so long slideshows are sent as several albums in order.)
-                if "images" in data and data["images"]:
-                    image_urls = [u if u.startswith("http") else "https://www.tikwm.com" + u for u in data["images"]]
-                    send_photo_urls(message.chat.id, image_urls)
-                    return
-
-                # Handle TikTok videos. Every address TikWM gives is tried (no-watermark, HD, then watermarked as a last
-                # resort - a video with a small watermark beats an error). Each download is checked to be a real video,
-                # and every user gets their own temp folder (the old shared file name mixed up simultaneous users).
-                video_urls = []
-                for key in ("play", "hdplay", "wmplay"):
-                    u = data.get(key)
-                    if u:
-                        video_urls.append(u if u.startswith("http") else "https://www.tikwm.com" + u)
-                if video_urls:
-                    work_dir = tempfile.mkdtemp(prefix="tt_", dir="downloads")
-                    try:
-                        for video_url in video_urls:
-                            try:
-                                path = fetch_video_file(video_url, work_dir, 1, headers=DESKTOP_HEADERS)
-                                tg_call(_send_video_file, message.chat.id, path)
-                                return
-                            except Exception as v_err:
-                                print(f"TikWM video address failed ({video_url[:80]}): {v_err}")
-                                errors.append(f"TikWM video: {str(v_err)[:150]}")
-                    finally:
-                        shutil.rmtree(work_dir, ignore_errors=True)
-            else:
-                errors.append(f"TikWM: {str(res.get('msg', 'no answer'))[:150]}")
-
-        except Exception as err:
-            print("TikWM API error, switching to the next TikTok engine:", err)
-            errors.append(f"TikWM: {str(err)[:150]}")
-
-        # TikTok engine #2: read the TikTok page itself (works even when the owner turned downloads off)
-        if send_from_engine(message.chat.id, "TikTok page reader",
-                            lambda d: fetch_tiktok_page_media(resolved_url, d), errors):
+        # TikTok page reader: works even when the owner turned downloads off (skipped when we are already slow)
+        if time.time() - t0 < 25 and send_from_engine(message.chat.id, "TikTok page reader",
+                                                        lambda d: fetch_tiktok_page_media(resolved_url, d), errors):
             return
 
         # TikTok photo post that TikWM could not give us: yt-dlp cannot read photo posts at all,
@@ -1702,7 +1828,9 @@ def _download_once(message, errors):
             if try_photo_engines(message.chat.id, raw_url, resolved_url, errors):
                 return
 
-        # Bulletproof fallback for TikTok videos using yt-dlp if TikWM fails
+        # Fallback for TikTok videos using yt-dlp if TikWM fails
+        hard_block = False
+        gone = False        # private / removed: nothing can fetch it, so the limited RapidAPI quota is not spent on it
         try:
             bot.send_chat_action(message.chat.id, 'upload_video')
             ydl_opts = {
@@ -1711,8 +1839,8 @@ def _download_once(message, errors):
                 'max_filesize': MAX_DOWNLOAD_BYTES,
                 'nocheckcertificate': True,
                 'quiet': True,
-                'retries': 3,
-                'socket_timeout': 30,
+                'retries': 1,
+                'socket_timeout': 15,
                 'http_headers': HEADERS
             }
             if os.path.exists('cookies.txt'):
@@ -1731,11 +1859,28 @@ def _download_once(message, errors):
         except Exception as ydl_err:
             print("TikTok yt-dlp fallback error:", ydl_err)
             errors.append(f"yt-dlp: {str(ydl_err)[:200]}")
+            hard_block = is_hard_block(str(ydl_err))
+            gone = any(k in str(ydl_err).lower() for k in ("private", "removed", "deleted", "status code 10204", "status code 10222"))
 
-        # Last engines (yt-dlp pretending to be Chrome, gallery-dl). The generic code further down would only repeat
-        # the plain yt-dlp attempt that just failed, so for TikTok everything ends here.
-        if try_photo_engines(message.chat.id, raw_url, resolved_url, errors):
-            return
+        # TikWM was only busy a moment ago: one last quick try (this is what rescued the 'works when I paste it again' cases)
+        if tikwm_busy and time.time() - t0 < 40:
+            time.sleep(2)
+            res = tikwm_lookup(raw_url)
+            if _tikwm_ok(res) and send_tikwm_result(message.chat.id, res, errors):
+                return
+
+        # Optional backup source (RapidAPI, limited free quota -> only here, when everything else failed)
+        if RAPIDAPI_KEY and not gone and time.time() - t0 < 40:
+            res = tiktok_rapidapi_lookup(raw_url, resolved_url, errors)
+            if _tikwm_ok(res) and send_tikwm_result(message.chat.id, res, errors):
+                return
+
+        # yt-dlp pretending to be Chrome - only worth it when yt-dlp's error was not a clear 'blocked / region locked /
+        # private / removed' (those fail the same way again). gallery-dl is only for photo posts, never for videos.
+        if not hard_block and "/photo/" not in url and time.time() - t0 < 45:
+            if send_from_engine(message.chat.id, "yt-dlp (browser mode)",
+                                lambda d: run_ytdlp_browser_mode(raw_url, d), errors):
+                return
         return 'failed'
 
     # --- SNAPCHAT ENGINE (Spotlight, shared snaps, stories): read the public page first, then the generic engines ---
@@ -1810,8 +1955,8 @@ def _download_once(message, errors):
         'max_filesize': MAX_DOWNLOAD_BYTES,      # bigger than 50 MB is fine: it is compressed before sending
         'nocheckcertificate': True,
         'quiet': True,
-        'retries': 3,
-        'socket_timeout': 30,
+        'retries': 2,
+        'socket_timeout': 15,
         'http_headers': HEADERS
     }
 
